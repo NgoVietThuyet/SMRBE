@@ -158,7 +158,8 @@ public class MeetingServiceImpl implements MeetingService {
     }
 
     private void publishStatus(String meetingId, int status, String action) {
-        room.broadcastToRoom(meetingId, "MeetingStatusChanged", Map.of("meetingId", meetingId, "status", status, "action", action));
+        vn.com.d2s.smr.common.TransactionCallbacks.afterCommit(() ->
+                room.broadcastToRoom(meetingId, "MeetingStatusChanged", Map.of("meetingId", meetingId, "status", status, "action", action)));
     }
 
     @Override
@@ -1140,9 +1141,11 @@ public class MeetingServiceImpl implements MeetingService {
                 msg.getCreateDate()
         );
         if (receiver.isEmpty()) {
-            room.broadcastToRoom(meetingId, "ReceiveMessage", response);
+            vn.com.d2s.smr.common.TransactionCallbacks.afterCommit(() ->
+                    room.broadcastToRoom(meetingId, "ReceiveMessage", response));
         } else {
-            room.sendToUsers(List.of(userName, receiver), "ReceiveMessage", response);
+            vn.com.d2s.smr.common.TransactionCallbacks.afterCommit(() ->
+                    room.sendToUsers(List.of(userName, receiver), "ReceiveMessage", response));
         }
         return response;
     }

@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import vn.com.d2s.smr.common.TransactionCallbacks;
 import vn.com.d2s.smr.config.AdminAccess;
 import vn.com.d2s.smr.dto.mt.poll.CreatePollRequest;
 import vn.com.d2s.smr.dto.mt.poll.PollResponse;
@@ -211,7 +212,10 @@ public class PollServiceImpl implements PollService {
     private PollResponse changed(MtPoll poll, String actor) {
         List<MtPollVote> pv = votes.findByPollIdIn(List.of(poll.getId()));
         PollResponse mine = toResponse(poll, pv, actor, names(poll.getMeetingId()), canManage(actor, poll.getMeetingId()));
-        room.broadcastToRoom(poll.getMeetingId(), "PollChanged", Map.of("meetingId", poll.getMeetingId(), "pollId", poll.getId()));
+        String meetingId = poll.getMeetingId();
+        String pollId = poll.getId();
+        TransactionCallbacks.afterCommit(() ->
+                room.broadcastToRoom(meetingId, "PollChanged", Map.of("meetingId", meetingId, "pollId", pollId)));
         return mine;
     }
 

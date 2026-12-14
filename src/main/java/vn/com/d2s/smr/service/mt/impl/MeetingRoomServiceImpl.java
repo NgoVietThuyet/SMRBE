@@ -1,8 +1,10 @@
 package vn.com.d2s.smr.service.mt.impl;
 
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import vn.com.d2s.smr.common.TransactionCallbacks;
 import vn.com.d2s.smr.config.AdminAccess;
 import vn.com.d2s.smr.dto.mt.meeting.MeetingSettingsDto;
 import vn.com.d2s.smr.dto.mt.room.AttendanceSummaryResponse;
@@ -223,9 +225,12 @@ public class MeetingRoomServiceImpl implements MeetingRoomService {
         r.setDecidedBy(decidedBy);
         r.setDecidedAt(LocalDateTime.now(clock));
         lobbyRepository.save(r);
-        publisher.sendToUsers(List.of(r.getUserName()), "LobbyDecision", Map.of(
-                "meetingId", r.getMeetingId(),
-                "state", admit ? "ADMITTED" : "REJECTED"));
+        String targetUser = r.getUserName();
+        String mId = r.getMeetingId();
+        String decisionState = admit ? "ADMITTED" : "REJECTED";
+        TransactionCallbacks.afterCommit(() -> publisher.sendToUsers(List.of(targetUser), "LobbyDecision", Map.of(
+                "meetingId", mId,
+                "state", decisionState)));
     }
 
     private void notifyLobbyChanged(String meetingId) {
@@ -234,7 +239,8 @@ public class MeetingRoomServiceImpl implements MeetingRoomService {
                 .map(MeetingPersonal::getUserName)
                 .toList();
         int pending = lobbyRepository.findByMeetingIdAndStatusOrderByRequestedAtAsc(meetingId, MtLobbyRequest.PENDING).size();
-        publisher.sendToUsers(moderators, "LobbyChanged", Map.of("meetingId", meetingId, "pending", pending));
+        TransactionCallbacks.afterCommit(() ->
+                publisher.sendToUsers(moderators, "LobbyChanged", Map.of("meetingId", meetingId, "pending", pending)));
     }
 
     // ===================== Thành viên trong phòng =====================
@@ -290,9 +296,12 @@ public class MeetingRoomServiceImpl implements MeetingRoomService {
 
         t.setJoined(false);
         personalRepository.save(t);
-        publisher.sendToUsers(List.of(t.getUserName()), "Kicked", Map.of("meetingId", meetingId, "by", userName));
-        publisher.removeUserFromRoom(meetingId, t.getUserName());
-        publisher.broadcastToRoom(meetingId, "ParticipantsChanged", Map.of("meetingId", meetingId));
+        String targetUser = t.getUserName();
+        TransactionCallbacks.afterCommit(() -> {
+            publisher.sendToUsers(List.of(targetUser), "Kicked", Map.of("meetingId", meetingId, "by", userName));
+            publisher.removeUserFromRoom(meetingId, targetUser);
+            publisher.broadcastToRoom(meetingId, "ParticipantsChanged", Map.of("meetingId", meetingId));
+        });
     }
 
     @Override
@@ -317,8 +326,15 @@ public class MeetingRoomServiceImpl implements MeetingRoomService {
         t.setUpdateBy(userName);
         t.setUpdateDate(LocalDateTime.now(clock));
         personalRepository.save(t);
-        publisher.sendToUsers(List.of(t.getUserName()), "RoleChanged", Map.of("meetingId", meetingId, "role", role));
-        publisher.broadcastToRoom(meetingId, "ParticipantsChanged", Map.of("meetingId", meetingId));
+        String targetUser = t.getUserName();
+        boolean targetIsModerator = RoomAdmission.isModerator(t);
+        TransactionCallbacks.afterCommit(() -> {
+            publisher.sendToUsers(List.of(targetUser), "RoleChanged", Map.of(
+                    "meetingId", meetingId,
+                    "role", role,
+                    "isModerator", targetIsModerator));
+            publisher.broadcastToRoom(meetingId, "ParticipantsChanged", Map.of("meetingId", meetingId));
+        });
     }
 
     // ===================== Bảng trắng =====================
@@ -349,26 +365,54 @@ public class MeetingRoomServiceImpl implements MeetingRoomService {
         if (content.length() > WHITEBOARD_MAX_CHARS) {
             throw new IllegalArgumentException("Bảng trắng quá lớn. Hãy xóa bớt nét vẽ.");
         }
-        MtWhiteboard board = whiteboardRepository.findFirstByMeetingId(meetingId).orElseGet(() -> {
-            MtWhiteboard b = new MtWhiteboard();
-            b.setId(UUID.randomUUID().toString().replace("-", ""));
-            b.setMeetingId(meetingId);
-            return b;
-        });
-        if (board.isLocked() && !moderator) {
-            throw new SecurityException("Chủ trì đã khóa bảng trắng.");
+        LocalDateTime now = LocalDateTime.now(clock);
+        MtWhiteboard existing = whiteboardRepository.findFirstByMeetingId(meetingId).orElse(null);
+        MtWhiteboard resultBoard;
+
+        if (existing == null) {
+            if (request != null && request.baseRevision() != 0) {
+                throw new WhiteboardConflictException(new WhiteboardResponse(0, "[]", false, null, null));
+            }
+            MtWhiteboard created = new MtWhiteboard();
+            created.setId(UUID.randomUUID().toString().replace("-", ""));
+            created.setMeetingId(meetingId);
+            created.setRevision(1);
+            created.setContentJson(content);
+            created.setUpdatedBy(userName);
+            created.setUpdatedAt(now);
+            try {
+                whiteboardRepository.saveAndFlush(created);
+            } catch (DataIntegrityViolationException ex) {
+                MtWhiteboard latest = whiteboardRepository.findFirstByMeetingId(meetingId).orElse(created);
+                throw new WhiteboardConflictException(toResponse(latest));
+            }
+            resultBoard = created;
+        } else {
+            if (existing.isLocked() && !moderator) {
+                throw new SecurityException("Chủ trì đã khóa bảng trắng.");
+            }
+            int expectedRevision = existing.getRevision();
+            if (request == null || request.baseRevision() != expectedRevision) {
+                throw new WhiteboardConflictException(toResponse(existing));
+            }
+            int nextRevision = expectedRevision + 1;
+            int updated = whiteboardRepository.updateIfRevisionMatches(
+                    existing.getId(), expectedRevision, nextRevision, content, userName, now);
+            if (updated == 0) {
+                MtWhiteboard latest = whiteboardRepository.findFirstByMeetingId(meetingId).orElse(existing);
+                throw new WhiteboardConflictException(toResponse(latest));
+            }
+            existing.setRevision(nextRevision);
+            existing.setContentJson(content);
+            existing.setUpdatedBy(userName);
+            existing.setUpdatedAt(now);
+            resultBoard = existing;
         }
-        if (request.baseRevision() != board.getRevision()) {
-            throw new WhiteboardConflictException(toResponse(board));
-        }
-        board.setRevision(board.getRevision() + 1);
-        board.setContentJson(content);
-        board.setUpdatedBy(userName);
-        board.setUpdatedAt(LocalDateTime.now(clock));
-        whiteboardRepository.save(board);
-        publisher.broadcastToRoom(meetingId, "WhiteboardSaved", Map.of(
-                "meetingId", meetingId, "revision", board.getRevision(), "by", userName));
-        return toResponse(board);
+
+        int savedRevision = resultBoard.getRevision();
+        TransactionCallbacks.afterCommit(() -> publisher.broadcastToRoom(meetingId, "WhiteboardSaved", Map.of(
+                "meetingId", meetingId, "revision", savedRevision, "by", userName)));
+        return toResponse(resultBoard);
     }
 
     @Override
@@ -385,8 +429,10 @@ public class MeetingRoomServiceImpl implements MeetingRoomService {
         board.setUpdatedBy(userName);
         board.setUpdatedAt(LocalDateTime.now(clock));
         whiteboardRepository.save(board);
-        publisher.setWhiteboardLocked(meetingId, locked);
-        publisher.broadcastToRoom(meetingId, "WhiteboardLockChanged", Map.of("meetingId", meetingId, "locked", locked));
+        TransactionCallbacks.afterCommit(() -> {
+            publisher.setWhiteboardLocked(meetingId, locked);
+            publisher.broadcastToRoom(meetingId, "WhiteboardLockChanged", Map.of("meetingId", meetingId, "locked", locked));
+        });
         return toResponse(board);
     }
 

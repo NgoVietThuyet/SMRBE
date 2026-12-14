@@ -61,8 +61,19 @@ public class MeetingTranscriptServiceImpl implements MeetingTranscriptService {
             if (list.size() > 2000) list.remove(0);
             return captionDto;
         }
-        // Cùng Id (FE gửi lại đoạn) → ghi đè, không nhân bản.
-        MeetingTranscriptSegment s = repository.findById(captionDto.getId()).orElseGet(MeetingTranscriptSegment::new);
+        // Cùng Id (FE gửi lại đoạn) → chỉ cho phép cập nhật nếu đúng cùng cuộc họp và cùng người nói (chống IDOR).
+        MeetingTranscriptSegment existing = repository.findById(captionDto.getId()).orElse(null);
+        if (existing != null) {
+            if (!meetingId.equals(existing.getMeetingId())) {
+                throw new SecurityException("Không thể ghi đè phụ đề của cuộc họp khác.");
+            }
+            if (existing.getSpeakerUserName() != null
+                    && captionDto.getSpeakerUserName() != null
+                    && !existing.getSpeakerUserName().equalsIgnoreCase(captionDto.getSpeakerUserName())) {
+                throw new SecurityException("Không thể ghi đè phụ đề của người khác.");
+            }
+        }
+        MeetingTranscriptSegment s = existing != null ? existing : new MeetingTranscriptSegment();
         s.setId(captionDto.getId());
         s.setMeetingId(meetingId);
         s.setSpeakerUserName(captionDto.getSpeakerUserName());

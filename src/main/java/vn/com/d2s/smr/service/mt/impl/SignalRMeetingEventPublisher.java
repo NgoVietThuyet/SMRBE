@@ -4,12 +4,15 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
 import com.fasterxml.jackson.databind.json.JsonMapper;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.context.annotation.Primary;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 import org.springframework.web.socket.CloseStatus;
 import org.springframework.web.socket.TextMessage;
 import org.springframework.web.socket.WebSocketSession;
+import org.springframework.web.socket.handler.ConcurrentWebSocketSessionDecorator;
 import org.springframework.web.socket.handler.TextWebSocketHandler;
 import vn.com.d2s.smr.config.HubAuthHandshakeInterceptor;
 import vn.com.d2s.smr.entity.mt.MeetingInfo;
@@ -24,13 +27,13 @@ import vn.com.d2s.smr.service.nt.UserNotificationPublisher;
 
 import java.io.IOException;
 import java.util.Collection;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Optional;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.CopyOnWriteArraySet;
 
 /**
  * Gateway tương thích giao thức SignalR (JSON) cho /meetinghub.
@@ -48,22 +51,26 @@ import java.util.concurrent.CopyOnWriteArraySet;
 public class SignalRMeetingEventPublisher extends TextWebSocketHandler
         implements MeetingEventPublisher, UserNotificationPublisher, RoomEventPublisher {
 
+    private static final Logger log = LoggerFactory.getLogger(SignalRMeetingEventPublisher.class);
     private static final String RECORD_SEPARATOR = "\u001e";
+    private static final int SEND_TIME_LIMIT_MS = 5000;
+    private static final int BUFFER_SIZE_LIMIT_BYTES = 512 * 1024;
+    private static final String PING_FRAME = "{\"type\":6}" + RECORD_SEPARATOR;
+
     private final ObjectMapper objectMapper = JsonMapper.builder()
             .findAndAddModules()
             .disable(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS)
             .build();
 
-    // Map: meetingId -> Set of WebSocketSessions
-    private final Map<String, Set<WebSocketSession>> meetingRooms = new ConcurrentHashMap<>();
+    // Map: meetingId -> (sessionId -> decorated WebSocketSession)
+    private final Map<String, Map<String, WebSocketSession>> meetingRooms = new ConcurrentHashMap<>();
     // Map: sessionId -> meetingId
     private final Map<String, String> sessionMeetingMap = new ConcurrentHashMap<>();
-    // Map: userName (lower-case) -> mọi kết nối của user đó
-    private final Map<String, Set<WebSocketSession>> userSessions = new ConcurrentHashMap<>();
-    // Mọi kết nối đang mở — để gửi ping keep-alive
-    private final Set<WebSocketSession> allSessions = new CopyOnWriteArraySet<>();
-    private static final String PING_FRAME = "{\"type\":6}" + RECORD_SEPARATOR;
-    // Map: sessionId -> ClientSessionId (FE sinh mỗi lần vào phòng) để ghép cặp vào/rời khi tính thời lượng
+    // Map: userName (lower-case) -> (sessionId -> decorated WebSocketSession)
+    private final Map<String, Map<String, WebSocketSession>> userSessions = new ConcurrentHashMap<>();
+    // Map: sessionId -> decorated WebSocketSession (mọi kết nối đang mở — để gửi ping keep-alive và tra cứu O(1))
+    private final Map<String, WebSocketSession> activeSessions = new ConcurrentHashMap<>();
+    // Map: sessionId -> ClientSessionId (FE sinh mỗi lần vào phòng, giữ lại để tham khảo)
     private final Map<String, String> sessionClientIds = new ConcurrentHashMap<>();
     // Map: meetingId -> bảng trắng đang khóa? (nạp lười từ DB, cập nhật qua setWhiteboardLocked)
     private final Map<String, Boolean> lockedBoards = new ConcurrentHashMap<>();
@@ -91,17 +98,25 @@ public class SignalRMeetingEventPublisher extends TextWebSocketHandler
     }
 
     @Override
-    public void afterConnectionEstablished(WebSocketSession session) {
-        allSessions.add(session);
+    public void afterConnectionEstablished(WebSocketSession rawSession) {
+        WebSocketSession session = new ConcurrentWebSocketSessionDecorator(
+                rawSession, SEND_TIME_LIMIT_MS, BUFFER_SIZE_LIMIT_BYTES);
+        String sid = session.getId();
+        activeSessions.put(sid, session);
         String userName = userNameOf(session);
         if (userName != null) {
-            userSessions.computeIfAbsent(key(userName), k -> new CopyOnWriteArraySet<>()).add(session);
+            userSessions.compute(key(userName), (k, map) -> {
+                Map<String, WebSocketSession> target = map != null ? map : new ConcurrentHashMap<>();
+                target.put(sid, session);
+                return target;
+            });
         }
         // Chờ handshake message của SignalR
     }
 
     @Override
-    protected void handleTextMessage(WebSocketSession session, TextMessage message) throws Exception {
+    protected void handleTextMessage(WebSocketSession rawSession, TextMessage message) {
+        WebSocketSession session = activeSessions.getOrDefault(rawSession.getId(), rawSession);
         String payload = message.getPayload();
         String[] frames = payload.split(RECORD_SEPARATOR);
 
@@ -111,30 +126,39 @@ public class SignalRMeetingEventPublisher extends TextWebSocketHandler
                 continue;
             }
 
-            JsonNode node = objectMapper.readTree(trimmed);
+            String invocationId = null;
+            try {
+                JsonNode node = objectMapper.readTree(trimmed);
 
-            // 1. Handshake request: {"protocol": "json", "version": 1}
-            if (node.has("protocol")) {
-                send(session, "{}" + RECORD_SEPARATOR);
-                continue;
-            }
+                // 1. Handshake request: {"protocol": "json", "version": 1}
+                if (node.has("protocol")) {
+                    send(session, "{}" + RECORD_SEPARATOR);
+                    continue;
+                }
 
-            // 2. Invocation request: {"type": 1, "target": "...", "arguments": [...], "invocationId": "..."}
-            if (node.has("type") && node.get("type").asInt() == 1) {
-                String target = node.has("target") ? node.get("target").asText() : "";
-                JsonNode args = node.get("arguments");
-                String invocationId = node.has("invocationId") ? node.get("invocationId").asText() : null;
+                // 2. Invocation request: {"type": 1, "target": "...", "arguments": [...], "invocationId": "..."}
+                if (node.has("type") && node.get("type").asInt() == 1) {
+                    String target = node.has("target") ? node.get("target").asText() : "";
+                    JsonNode args = node.get("arguments");
+                    invocationId = node.has("invocationId") && !node.get("invocationId").isNull()
+                            ? node.get("invocationId").asText() : null;
 
-                handleInvocation(session, target, args, invocationId);
+                    handleInvocation(session, target, args, invocationId);
+                }
+            } catch (Exception e) {
+                log.warn("Malformed or failed SignalR frame on session {}: {}", session.getId(), e.getMessage());
+                if (invocationId != null) {
+                    sendCompletion(session, invocationId, "Yêu cầu không hợp lệ.");
+                }
             }
         }
     }
 
-    private void handleInvocation(WebSocketSession session, String target, JsonNode args, String invocationId) throws IOException {
+    private void handleInvocation(WebSocketSession session, String target, JsonNode args, String invocationId) {
         String error = null;
         String meetingId = args != null && args.size() > 0 ? args.get(0).asText() : null;
         if ("JoinMeeting".equalsIgnoreCase(target) && meetingId != null) {
-            // Tham số 2 (tuỳ chọn): ClientSessionId — mỗi lần vào phòng FE sinh một mã để ghép cặp vào/rời.
+            // Tham số 2 (tuỳ chọn): ClientSessionId
             String clientSessionId = args.size() > 1 && !args.get(1).isNull() ? args.get(1).asText() : session.getId();
             error = canJoin(session, meetingId);
             if (error == null) {
@@ -143,8 +167,7 @@ public class SignalRMeetingEventPublisher extends TextWebSocketHandler
                     leaveRoom(session, current);
                 }
                 if (!meetingId.equals(current)) {
-                    sessionClientIds.put(session.getId(), clientSessionId);
-                    joinRoom(session, meetingId);
+                    joinRoom(session, meetingId, clientSessionId);
                 }
             }
         } else if ("LeaveMeeting".equalsIgnoreCase(target) && meetingId != null) {
@@ -184,8 +207,12 @@ public class SignalRMeetingEventPublisher extends TextWebSocketHandler
                         transcriptService.saveTranscriptSegment(meetingId, dto);
                     }
                     broadcastToRoom(meetingId, "ReceiveCaption", dto);
-                } catch (Exception ignored) {
-                    // phụ đề sai định dạng → bỏ qua
+                } catch (Exception e) {
+                    log.warn("Failed to process SendCaption for meeting {} on session {}: {}",
+                            meetingId, session.getId(), e.getMessage());
+                    error = e.getMessage() != null && !e.getMessage().isBlank()
+                            ? e.getMessage()
+                            : "Không thể lưu phụ đề.";
                 }
             } else {
                 error = "Bạn chưa tham gia phòng họp này.";
@@ -193,8 +220,14 @@ public class SignalRMeetingEventPublisher extends TextWebSocketHandler
         }
 
         if (invocationId != null) {
+            sendCompletion(session, invocationId, error);
+        }
+    }
+
+    private void sendCompletion(WebSocketSession session, String invocationId, String error) {
+        try {
             // Completion message: SignalR client reject promise khi có "error".
-            Map<String, Object> response = new java.util.HashMap<>();
+            Map<String, Object> response = new HashMap<>();
             response.put("type", 3);
             response.put("invocationId", invocationId);
             if (error != null) {
@@ -203,6 +236,8 @@ public class SignalRMeetingEventPublisher extends TextWebSocketHandler
                 response.put("result", null);
             }
             send(session, objectMapper.writeValueAsString(response) + RECORD_SEPARATOR);
+        } catch (Exception e) {
+            log.warn("Failed to serialize SignalR completion for invocation {}: {}", invocationId, e.getMessage());
         }
     }
 
@@ -255,9 +290,26 @@ public class SignalRMeetingEventPublisher extends TextWebSocketHandler
         return meetingId != null && meetingId.equals(sessionMeetingMap.get(session.getId()));
     }
 
-    private synchronized void joinRoom(WebSocketSession session, String meetingId) {
-        meetingRooms.computeIfAbsent(meetingId, k -> new CopyOnWriteArraySet<>()).add(session);
-        sessionMeetingMap.put(session.getId(), meetingId);
+    private void joinRoom(WebSocketSession session, String meetingId, String clientSessionId) {
+        String sid = session.getId();
+        if (!session.isOpen() || !activeSessions.containsKey(sid)) {
+            return;
+        }
+        String previous = sessionMeetingMap.put(sid, meetingId);
+        if (meetingId.equals(previous)) {
+            return;
+        }
+        sessionClientIds.put(sid, clientSessionId);
+        meetingRooms.compute(meetingId, (k, map) -> {
+            Map<String, WebSocketSession> target = map != null ? map : new ConcurrentHashMap<>();
+            target.put(sid, session);
+            return target;
+        });
+        // Kiểm tra lại phòng trường hợp afterConnectionClosed chạy song song ngay lúc đang vào phòng.
+        if (!session.isOpen() || !activeSessions.containsKey(sid)) {
+            leaveRoom(session, meetingId);
+            return;
+        }
         String userName = userNameOf(session);
         recordAttendance(meetingId, userName, MtAttendanceEvent.ENTER, session);
 
@@ -265,56 +317,65 @@ public class SignalRMeetingEventPublisher extends TextWebSocketHandler
                 "meetingId", meetingId,
                 "userName", userName == null ? "" : userName,
                 "action", "joined",
-                "connectionId", session.getId()
+                "connectionId", sid
         ));
     }
 
+    /**
+     * Dùng chính {@code session.getId()} (duy nhất cho từng kết nối WebSocket) làm khóa phiên điểm danh
+     * để khi mobile reconnect nhanh rồi socket cũ mới đóng, sự kiện LEAVE của socket cũ không đóng nhầm khoảng của socket mới.
+     */
     private void recordAttendance(String meetingId, String userName, int type, WebSocketSession session) {
         if (userName == null) {
             return;
         }
         try {
-            attendanceService.record(meetingId, userName, type, sessionClientIds.getOrDefault(session.getId(), session.getId()));
-        } catch (RuntimeException ignored) {
-            // DB lỗi không được làm hỏng kết nối realtime
+            attendanceService.record(meetingId, userName, type, session.getId());
+        } catch (RuntimeException e) {
+            log.warn("Failed to record attendance (type={}) for user {} in meeting {}: {}",
+                    type, userName, meetingId, e.getMessage());
         }
     }
 
-    private synchronized void leaveRoom(WebSocketSession session, String meetingId) {
-        Set<WebSocketSession> room = meetingRooms.get(meetingId);
-        if (room != null) {
-            room.remove(session);
-            if (room.isEmpty()) {
-                meetingRooms.remove(meetingId);
-            }
-        }
-        if (sessionMeetingMap.remove(session.getId()) == null) {
+    private void leaveRoom(WebSocketSession session, String meetingId) {
+        String sid = session.getId();
+        meetingRooms.computeIfPresent(meetingId, (k, map) -> {
+            map.remove(sid);
+            return map.isEmpty() ? null : map;
+        });
+        if (!sessionMeetingMap.remove(sid, meetingId)) {
             return;
         }
         String userName = userNameOf(session);
         recordAttendance(meetingId, userName, MtAttendanceEvent.LEAVE, session);
-        sessionClientIds.remove(session.getId());
+        sessionClientIds.remove(sid);
 
         broadcastToRoom(meetingId, "PresenceChanged", Map.of(
                 "meetingId", meetingId,
                 "userName", userName == null ? "" : userName,
                 "action", "left",
-                "connectionId", session.getId()
+                "connectionId", sid
         ));
     }
 
     @Override
     public void afterConnectionClosed(WebSocketSession session, CloseStatus status) {
-        allSessions.remove(session);
-        String meetingId = sessionMeetingMap.get(session.getId());
+        cleanupSession(session);
+    }
+
+    private void cleanupSession(WebSocketSession session) {
+        String sid = session.getId();
+        activeSessions.remove(sid);
+        String meetingId = sessionMeetingMap.get(sid);
         if (meetingId != null) {
             leaveRoom(session, meetingId);
         }
+        sessionClientIds.remove(sid);
         String userName = userNameOf(session);
         if (userName != null) {
-            userSessions.computeIfPresent(key(userName), (k, set) -> {
-                set.remove(session);
-                return set.isEmpty() ? null : set;
+            userSessions.computeIfPresent(key(userName), (k, map) -> {
+                map.remove(sid);
+                return map.isEmpty() ? null : map;
             });
         }
     }
@@ -325,11 +386,11 @@ public class SignalRMeetingEventPublisher extends TextWebSocketHandler
      */
     @Scheduled(fixedRateString = "${smr.hub.keep-alive-ms:15000}")
     public void sendKeepAlive() {
-        for (WebSocketSession session : allSessions) {
+        for (WebSocketSession session : activeSessions.values()) {
             if (session.isOpen()) {
                 send(session, PING_FRAME);
             } else {
-                allSessions.remove(session);
+                cleanupSession(session);
             }
         }
     }
@@ -375,11 +436,11 @@ public class SignalRMeetingEventPublisher extends TextWebSocketHandler
             return;
         }
         for (String userName : userNames) {
-            Set<WebSocketSession> sessions = userSessions.get(key(userName));
+            Map<String, WebSocketSession> sessions = userSessions.get(key(userName));
             if (sessions == null) {
                 continue;
             }
-            for (WebSocketSession session : sessions) {
+            for (WebSocketSession session : sessions.values()) {
                 send(session, json);
             }
         }
@@ -391,7 +452,7 @@ public class SignalRMeetingEventPublisher extends TextWebSocketHandler
     }
 
     private void broadcastToRoom(String meetingId, String target, Object payload, WebSocketSession except) {
-        Set<WebSocketSession> room = meetingRooms.get(meetingId);
+        Map<String, WebSocketSession> room = meetingRooms.get(meetingId);
         if (room == null || room.isEmpty()) {
             return;
         }
@@ -399,8 +460,9 @@ public class SignalRMeetingEventPublisher extends TextWebSocketHandler
         if (json == null) {
             return;
         }
-        for (WebSocketSession session : room) {
-            if (session != except) {
+        String exceptId = except != null ? except.getId() : null;
+        for (WebSocketSession session : room.values()) {
+            if (exceptId == null || !exceptId.equals(session.getId())) {
                 send(session, json);
             }
         }
@@ -413,10 +475,10 @@ public class SignalRMeetingEventPublisher extends TextWebSocketHandler
 
     @Override
     public Set<String> onlineUsers(String meetingId) {
-        Set<WebSocketSession> room = meetingRooms.get(meetingId);
+        Map<String, WebSocketSession> room = meetingRooms.get(meetingId);
         Set<String> users = new HashSet<>();
         if (room != null) {
-            for (WebSocketSession session : room) {
+            for (WebSocketSession session : room.values()) {
                 String userName = userNameOf(session);
                 if (userName != null && session.isOpen()) {
                     users.add(key(userName));
@@ -428,12 +490,14 @@ public class SignalRMeetingEventPublisher extends TextWebSocketHandler
 
     @Override
     public void removeUserFromRoom(String meetingId, String userName) {
-        Set<WebSocketSession> room = meetingRooms.get(meetingId);
+        Map<String, WebSocketSession> room = meetingRooms.get(meetingId);
         if (room == null || userName == null) {
             return;
         }
-        for (WebSocketSession session : room) {
-            if (key(userName).equals(userNameOf(session) == null ? null : key(userNameOf(session)))) {
+        String targetKey = key(userName);
+        for (WebSocketSession session : room.values()) {
+            String sessionUser = userNameOf(session);
+            if (sessionUser != null && targetKey.equals(key(sessionUser))) {
                 leaveRoom(session, meetingId);
             }
         }
@@ -457,16 +521,17 @@ public class SignalRMeetingEventPublisher extends TextWebSocketHandler
         }
     }
 
-    /** WebSocketSession không thread-safe khi gửi đồng thời (event nghiệp vụ + phòng họp). */
+    /** Gửi qua ConcurrentWebSocketSessionDecorator (đã giới hạn sendTimeLimit và bufferSizeLimit). */
     private void send(WebSocketSession session, String json) {
         if (!session.isOpen()) {
             return;
         }
-        synchronized (session) {
-            try {
-                session.sendMessage(new TextMessage(json));
-            } catch (IOException | IllegalStateException e) {
-                // Ignore individual session send failure
+        try {
+            session.sendMessage(new TextMessage(json));
+        } catch (IOException | RuntimeException e) {
+            // Session đóng hoặc vượt ngưỡng sendTimeLimit/bufferSizeLimit → dọn dẹp nếu đã đóng
+            if (!session.isOpen()) {
+                cleanupSession(session);
             }
         }
     }

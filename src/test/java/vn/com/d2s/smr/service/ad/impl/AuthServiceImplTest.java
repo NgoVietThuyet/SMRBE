@@ -20,6 +20,7 @@ import vn.com.d2s.smr.repository.md.MdTitleRepository;
 import vn.com.d2s.smr.repository.mt.MeetingInfoRepository;
 import vn.com.d2s.smr.repository.mt.MeetingPersonalRepository;
 import vn.com.d2s.smr.service.ad.PasswordResetNotifier;
+import vn.com.d2s.smr.service.ad.RefreshTokenIdentity;
 import vn.com.d2s.smr.service.ad.TokenPair;
 import vn.com.d2s.smr.service.ad.TokenService;
 
@@ -142,7 +143,7 @@ class AuthServiceImplTest {
     @Test
     void refreshRotatesTokenPairForActiveAccount() {
         AdAccount account = activeAccount();
-        when(tokenService.resolveRefreshTokenOwner("old-refresh-token")).thenReturn(Optional.of("admin"));
+        when(tokenService.resolveRefreshToken("old-refresh-token")).thenReturn(Optional.of(new RefreshTokenIdentity("admin", 1)));
         when(accountRepository.findById("admin")).thenReturn(Optional.of(account));
         when(tokenService.issueFor(account)).thenReturn(new TokenPair("new-access-token", "new-refresh-token"));
 
@@ -158,8 +159,23 @@ class AuthServiceImplTest {
     }
 
     @Test
+    void refreshRejectsRevokedTokenVersion() {
+        AdAccount account = activeAccount();
+        account.setTokenVersion(2);
+        when(tokenService.resolveRefreshToken("revoked-refresh-token")).thenReturn(Optional.of(new RefreshTokenIdentity("admin", 1)));
+        when(accountRepository.findById("admin")).thenReturn(Optional.of(account));
+
+        AuthResultResponse result = authService.refresh(new RefreshTokenRequest("revoked-refresh-token"));
+
+        assertThat(result.success()).isFalse();
+        assertThat(result.message()).contains("thu hồi");
+        verify(accountRepository, never()).save(account);
+        verify(tokenService, never()).issueFor(account);
+    }
+
+    @Test
     void refreshRejectsInvalidTokenWithoutLoadingAccount() {
-        when(tokenService.resolveRefreshTokenOwner("invalid-token")).thenReturn(Optional.empty());
+        when(tokenService.resolveRefreshToken("invalid-token")).thenReturn(Optional.empty());
 
         AuthResultResponse result = authService.refresh(new RefreshTokenRequest("invalid-token"));
 
@@ -172,7 +188,7 @@ class AuthServiceImplTest {
     void refreshRejectsLockedAccountWithoutIssuingTokens() {
         AdAccount account = activeAccount();
         account.setActive(false);
-        when(tokenService.resolveRefreshTokenOwner("refresh-token")).thenReturn(Optional.of("admin"));
+        when(tokenService.resolveRefreshToken("refresh-token")).thenReturn(Optional.of(new RefreshTokenIdentity("admin", 1)));
         when(accountRepository.findById("admin")).thenReturn(Optional.of(account));
 
         AuthResultResponse result = authService.refresh(new RefreshTokenRequest("refresh-token"));

@@ -5,7 +5,9 @@ import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 import vn.com.d2s.smr.config.AdminAccess;
 import vn.com.d2s.smr.config.FaceProperties;
 import vn.com.d2s.smr.dto.ad.auth.AuthResultResponse;
@@ -44,6 +46,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
+import java.util.function.Supplier;
 
 /**
  * Quyết định nhận dạng nằm ở đây (dịch vụ phụ chỉ tính đặc trưng): kiểm tra mã thử thách, mặt thật, so cosine,
@@ -84,6 +87,21 @@ public class FaceAuthServiceImpl implements FaceAuthService {
     private final PasswordEncoder passwordEncoder;
     private final AuthService authService;
     private final Clock clock;
+    private PlatformTransactionManager transactionManager;
+
+    @Autowired(required = false)
+    void setTransactionManager(PlatformTransactionManager transactionManager) {
+        this.transactionManager = transactionManager;
+    }
+
+    private <T> T inTransaction(boolean readOnly, Supplier<T> action) {
+        if (transactionManager == null) {
+            return action.get();
+        }
+        TransactionTemplate template = new TransactionTemplate(transactionManager);
+        template.setReadOnly(readOnly);
+        return template.execute(status -> action.get());
+    }
 
     @Autowired
     public FaceAuthServiceImpl(AdAccountRepository accountRepository, AdFaceTemplateRepository templateRepository,
@@ -130,7 +148,6 @@ public class FaceAuthServiceImpl implements FaceAuthService {
     // ===================== Đăng nhập 1:1 =====================
 
     @Override
-    @Transactional
     public AuthResultResponse login(FaceLoginRequest request, String ip) {
         if (!ready()) return AuthResultResponse.failure("Tính năng đăng nhập bằng khuôn mặt chưa được bật.");
         String login = request.userName().trim();
@@ -143,6 +160,7 @@ public class FaceAuthServiceImpl implements FaceAuthService {
         if (!challenges.consume(request.challengeId(), ip)) {
             return AuthResultResponse.failure("Phiên quét mặt đã hết hạn. Hãy quét lại.");
         }
+        // Gọi face-service HTTP NGOÀI transaction DB để tránh giữ kết nối HikariCP tới 20 giây.
         Probe probe;
         try {
             probe = analyze(request.frames(), props.minFrames(), props.maxFrames());
@@ -153,22 +171,23 @@ public class FaceAuthServiceImpl implements FaceAuthService {
             return AuthResultResponse.failure("Dịch vụ nhận dạng khuôn mặt tạm thời không khả dụng. Hãy dùng mật khẩu.");
         }
 
-        AdAccount account = accountRepository.findFirstByUserNameOrEmail(login, login).orElse(null);
-        if (account != null && eligible(account)) {
-            double best = bestSimilarity(probe.embedding(), templateRepository.findByUserNameIgnoreCaseAndActiveTrue(account.getUserName()));
-            if (best >= props.threshold()) {
-                limiter.success(ipKey, userKey);
-                return authService.loginVerified(account);
+        return inTransaction(false, () -> {
+            AdAccount account = accountRepository.findFirstByUserNameOrEmail(login, login).orElse(null);
+            if (account != null && eligible(account)) {
+                double best = bestSimilarity(probe.embedding(), templateRepository.findByUserNameIgnoreCaseAndActiveTrue(account.getUserName()));
+                if (best >= props.threshold()) {
+                    limiter.success(ipKey, userKey);
+                    return authService.loginVerified(account);
+                }
             }
-        }
-        limiter.fail(ipKey, userKey);
-        return AuthResultResponse.failure(GENERIC);
+            limiter.fail(ipKey, userKey);
+            return AuthResultResponse.failure(GENERIC);
+        });
     }
 
     // ===================== Vào họp: 1:N trong thành viên cuộc họp =====================
 
     @Override
-    @Transactional
     public AuthResultResponse join(FaceJoinRequest request, String ip) {
         if (!ready()) return AuthResultResponse.failure("Tính năng đăng nhập bằng khuôn mặt chưa được bật.");
         String ipKey = "ip:" + ip;
@@ -179,6 +198,7 @@ public class FaceAuthServiceImpl implements FaceAuthService {
         if (!challenges.consume(request.challengeId(), ip)) {
             return AuthResultResponse.failure("Phiên quét mặt đã hết hạn. Hãy quét lại.");
         }
+        // Gọi face-service HTTP NGOÀI transaction DB để tránh giữ kết nối HikariCP tới 20 giây.
         Probe probe;
         try {
             probe = analyze(request.frames(), props.minFrames(), props.maxFrames());
@@ -189,45 +209,46 @@ public class FaceAuthServiceImpl implements FaceAuthService {
             return AuthResultResponse.failure("Dịch vụ nhận dạng khuôn mặt tạm thời không khả dụng.");
         }
 
-        MeetingInfo meeting = meetingRepository.findFirstByRoomCodeIgnoreCaseAndDeletedFalse(request.roomCode().trim()).orElse(null);
-        if (meeting == null || (meeting.getStatus() != 1 && meeting.getStatus() != 2)) {
+        return inTransaction(false, () -> {
+            MeetingInfo meeting = meetingRepository.findFirstByRoomCodeIgnoreCaseAndDeletedFalse(request.roomCode().trim()).orElse(null);
+            if (meeting == null || (meeting.getStatus() != 1 && meeting.getStatus() != 2)) {
+                limiter.fail(ipKey);
+                return AuthResultResponse.failure(GENERIC);
+            }
+            List<String> memberNames = personalRepository.findByMeetingId(meeting.getId()).stream()
+                    .map(MeetingPersonal::getUserName).filter(u -> !RoomAdmission.isGuest(u)).distinct().toList();
+            Map<String, AdAccount> accounts = new HashMap<>();
+            for (AdAccount a : accountRepository.findAllById(memberNames)) {
+                if (eligible(a)) accounts.put(a.getUserName().toLowerCase(Locale.ROOT), a);
+            }
+            List<AdFaceTemplate> templates = accounts.isEmpty() ? List.of()
+                    : templateRepository.findByUserNameInAndActiveTrue(accounts.values().stream().map(AdAccount::getUserName).toList());
+
+            Map<String, List<AdFaceTemplate>> byUser = new HashMap<>();
+            for (AdFaceTemplate t : templates) byUser.computeIfAbsent(t.getUserName().toLowerCase(Locale.ROOT), k -> new ArrayList<>()).add(t);
+            record Scored(String user, double score) {
+            }
+            List<Scored> scored = new ArrayList<>();
+            for (Map.Entry<String, List<AdFaceTemplate>> e : byUser.entrySet()) {
+                scored.add(new Scored(e.getKey(), bestSimilarity(probe.embedding(), e.getValue())));
+            }
+            scored.sort(Comparator.comparingDouble(Scored::score).reversed());
+            if (!scored.isEmpty() && scored.get(0).score() >= props.threshold()
+                    && (scored.size() == 1 || scored.get(0).score() - scored.get(1).score() >= props.margin())) {
+                limiter.success(ipKey);
+                return authService.loginVerified(accounts.get(scored.get(0).user()));
+            }
             limiter.fail(ipKey);
             return AuthResultResponse.failure(GENERIC);
-        }
-        List<String> memberNames = personalRepository.findByMeetingId(meeting.getId()).stream()
-                .map(MeetingPersonal::getUserName).filter(u -> !RoomAdmission.isGuest(u)).distinct().toList();
-        Map<String, AdAccount> accounts = new HashMap<>();
-        for (AdAccount a : accountRepository.findAllById(memberNames)) {
-            if (eligible(a)) accounts.put(a.getUserName().toLowerCase(Locale.ROOT), a);
-        }
-        List<AdFaceTemplate> templates = accounts.isEmpty() ? List.of()
-                : templateRepository.findByUserNameInAndActiveTrue(accounts.values().stream().map(AdAccount::getUserName).toList());
-
-        Map<String, List<AdFaceTemplate>> byUser = new HashMap<>();
-        for (AdFaceTemplate t : templates) byUser.computeIfAbsent(t.getUserName().toLowerCase(Locale.ROOT), k -> new ArrayList<>()).add(t);
-        record Scored(String user, double score) {
-        }
-        List<Scored> scored = new ArrayList<>();
-        for (Map.Entry<String, List<AdFaceTemplate>> e : byUser.entrySet()) {
-            scored.add(new Scored(e.getKey(), bestSimilarity(probe.embedding(), e.getValue())));
-        }
-        scored.sort(Comparator.comparingDouble(Scored::score).reversed());
-        if (!scored.isEmpty() && scored.get(0).score() >= props.threshold()
-                && (scored.size() == 1 || scored.get(0).score() - scored.get(1).score() >= props.margin())) {
-            limiter.success(ipKey);
-            return authService.loginVerified(accounts.get(scored.get(0).user()));
-        }
-        limiter.fail(ipKey);
-        return AuthResultResponse.failure(GENERIC);
+        });
     }
 
     // ===================== Đăng ký =====================
 
     @Override
-    @Transactional
     public FaceActionResult enroll(String userName, FaceEnrollRequest request) {
         if (!ready()) return FaceActionResult.failure("Tính năng đăng nhập bằng khuôn mặt chưa được bật.");
-        AdAccount account = accountRepository.findById(userName).orElse(null);
+        AdAccount account = inTransaction(true, () -> accountRepository.findById(userName).orElse(null));
         if (account == null || !account.isActive()) return FaceActionResult.failure("Tài khoản không hợp lệ.");
         if (!eligible(account)) {
             return FaceActionResult.failure("Tài khoản quản trị không dùng đăng nhập bằng khuôn mặt.");
@@ -247,10 +268,9 @@ public class FaceAuthServiceImpl implements FaceAuthService {
     }
 
     @Override
-    @Transactional
     public FaceActionResult enrollByAdmin(String targetUserName, FaceAdminEnrollRequest request) {
         if (!ready()) return FaceActionResult.failure("Tính năng đăng nhập bằng khuôn mặt chưa được bật.");
-        AdAccount account = accountRepository.findById(targetUserName).orElse(null);
+        AdAccount account = inTransaction(true, () -> accountRepository.findById(targetUserName).orElse(null));
         if (account == null || !account.isActive()) return FaceActionResult.failure("Tài khoản không hợp lệ.");
         if (!eligible(account)) {
             return FaceActionResult.failure("Tài khoản quản trị không dùng đăng nhập bằng khuôn mặt.");
@@ -261,7 +281,7 @@ public class FaceAuthServiceImpl implements FaceAuthService {
         return storeEnrollment(account, request.frames());
     }
 
-    /** Phân tích ảnh, kiểm tra cùng một người + không trùng tài khoản khác rồi lưu mẫu mã hóa (thay mẫu cũ). */
+    /** Phân tích ảnh (ngoài DB tx), kiểm tra cùng một người + không trùng tài khoản khác rồi lưu mẫu mã hóa trong DB tx. */
     private FaceActionResult storeEnrollment(AdAccount account, List<String> frames) {
         String userName = account.getUserName();
         List<float[]> embeddings;
@@ -289,29 +309,32 @@ public class FaceAuthServiceImpl implements FaceAuthService {
             }
         }
         float[] mean = FaceMath.mean(embeddings);
-        // Chống đăng ký mặt người khác: không được giống mẫu của tài khoản khác.
-        for (AdFaceTemplate t : templateRepository.findByActiveTrue()) {
-            if (t.getUserName().equalsIgnoreCase(userName)) continue;
-            if (similarityTo(mean, t) >= props.threshold()) {
-                return FaceActionResult.failure("Khuôn mặt này đã được đăng ký cho một tài khoản khác.");
-            }
-        }
 
-        templateRepository.deleteByUserNameIgnoreCase(userName);
-        LocalDateTime now = LocalDateTime.now(clock);
-        for (float[] e : embeddings) {
-            AdFaceTemplate t = new AdFaceTemplate();
-            t.setId(UUID.randomUUID().toString().replace("-", ""));
-            t.setUserName(account.getUserName());
-            t.setEmbedding(crypto.encrypt(e, account.getUserName()));
-            t.setModel(model);
-            t.setDim(dim);
-            t.setQuality(quality);
-            t.setCreatedAt(now);
-            t.setActive(true);
-            templateRepository.save(t);
-        }
-        return FaceActionResult.ok("Đã đăng ký khuôn mặt.");
+        return inTransaction(false, () -> {
+            // Chống đăng ký mặt người khác: không được giống mẫu của tài khoản khác.
+            for (AdFaceTemplate t : templateRepository.findByActiveTrue()) {
+                if (t.getUserName().equalsIgnoreCase(userName)) continue;
+                if (similarityTo(mean, t) >= props.threshold()) {
+                    return FaceActionResult.failure("Khuôn mặt này đã được đăng ký cho một tài khoản khác.");
+                }
+            }
+
+            templateRepository.deleteByUserNameIgnoreCase(userName);
+            LocalDateTime now = LocalDateTime.now(clock);
+            for (float[] e : embeddings) {
+                AdFaceTemplate t = new AdFaceTemplate();
+                t.setId(UUID.randomUUID().toString().replace("-", ""));
+                t.setUserName(account.getUserName());
+                t.setEmbedding(crypto.encrypt(e, account.getUserName()));
+                t.setModel(model);
+                t.setDim(dim);
+                t.setQuality(quality);
+                t.setCreatedAt(now);
+                t.setActive(true);
+                templateRepository.save(t);
+            }
+            return FaceActionResult.ok("Đã đăng ký khuôn mặt.");
+        });
     }
 
     @Override

@@ -10,6 +10,8 @@ public interface TokenService {
 
     Optional<String> resolveRefreshTokenOwner(String refreshToken);
 
+    Optional<RefreshTokenIdentity> resolveRefreshToken(String refreshToken);
+
     String issueResetToken(AdAccount account);
 
     String issueForGuest(String guestUserName, String displayName, String meetingId);

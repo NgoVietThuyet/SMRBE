@@ -30,6 +30,7 @@ import vn.com.d2s.smr.repository.mt.MeetingInfoRepository;
 import vn.com.d2s.smr.repository.mt.MeetingPersonalRepository;
 import vn.com.d2s.smr.service.ad.AuthService;
 import vn.com.d2s.smr.service.ad.PasswordResetNotifier;
+import vn.com.d2s.smr.service.ad.RefreshTokenIdentity;
 import vn.com.d2s.smr.service.ad.ResetTokenIdentity;
 import vn.com.d2s.smr.service.ad.TokenPair;
 import vn.com.d2s.smr.service.ad.TokenService;
@@ -194,14 +195,17 @@ public class AuthServiceImpl implements AuthService {
     @Override
     @Transactional
     public AuthResultResponse refresh(RefreshTokenRequest request) {
-        String userName = tokenService.resolveRefreshTokenOwner(request.refreshToken()).orElse(null);
-        if (userName == null) {
+        RefreshTokenIdentity identity = tokenService.resolveRefreshToken(request.refreshToken()).orElse(null);
+        if (identity == null) {
             return AuthResultResponse.failure("Refresh token không hợp lệ hoặc đã hết hạn.");
         }
 
-        AdAccount account = accountRepository.findById(userName).orElse(null);
+        AdAccount account = accountRepository.findById(identity.userName()).orElse(null);
         if (account == null || !account.isActive()) {
             return AuthResultResponse.failure("Tài khoản không tồn tại hoặc đã bị khóa.");
+        }
+        if (account.getTokenVersion() != identity.tokenVersion()) {
+            return AuthResultResponse.failure("Phiên đăng nhập đã bị thu hồi. Vui lòng đăng nhập lại.");
         }
 
         account.setUpdateDate(LocalDateTime.now(clock));

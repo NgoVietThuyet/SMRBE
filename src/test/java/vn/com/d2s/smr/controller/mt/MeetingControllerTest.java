@@ -340,6 +340,7 @@ class MeetingControllerTest {
         vn.com.d2s.smr.dto.mt.ai.MeetingRagStatusResponse statusResp = new vn.com.d2s.smr.dto.mt.ai.MeetingRagStatusResponse(
                 "m1", true, 5, LocalDateTime.now(), "5 chunks"
         );
+        when(meetingService.getMeetingDetail("user1", "m1")).thenReturn(Optional.of(sampleDetail("m1")));
         when(ragService.getRagStatus("m1")).thenReturn(statusResp);
 
         mockMvc.perform(get("/api/Meeting/m1/ai/status").principal(() -> "user1"))
@@ -347,6 +348,14 @@ class MeetingControllerTest {
                 .andExpect(jsonPath("$.status").value(true))
                 .andExpect(jsonPath("$.data.indexed").value(true))
                 .andExpect(jsonPath("$.data.chunkCount").value(5));
+    }
+
+    @Test
+    void getAiRagStatusReturns404WhenMeetingMissing() throws Exception {
+        when(meetingService.getMeetingDetail("user1", "missing")).thenReturn(Optional.empty());
+
+        mockMvc.perform(get("/api/Meeting/missing/ai/status").principal(() -> "user1"))
+                .andExpect(status().isNotFound());
     }
 
     @Test
@@ -376,6 +385,7 @@ class MeetingControllerTest {
     void askMeetingAiReturns200() throws Exception {
         vn.com.d2s.smr.dto.mt.ai.MeetingAiChatRequest req = new vn.com.d2s.smr.dto.mt.ai.MeetingAiChatRequest("Tóm tắt cuộc họp", null);
         vn.com.d2s.smr.dto.mt.ai.MeetingAiChatResponse resp = vn.com.d2s.smr.dto.mt.ai.MeetingAiChatResponse.success("Đây là tóm tắt", List.of(), "default");
+        when(meetingService.getMeetingDetail("user1", "m1")).thenReturn(Optional.of(sampleDetail("m1")));
         when(ragService.askMeetingAssistant("m1", "user1", "Tóm tắt cuộc họp")).thenReturn(resp);
 
         mockMvc.perform(post("/api/Meeting/m1/ai/chat")

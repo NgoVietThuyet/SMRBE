@@ -13,6 +13,7 @@ import vn.com.d2s.smr.config.JwtProperties;
 import vn.com.d2s.smr.entity.ad.AdAccount;
 import vn.com.d2s.smr.service.ad.TokenPair;
 import vn.com.d2s.smr.service.ad.TokenService;
+import vn.com.d2s.smr.service.ad.RefreshTokenIdentity;
 import vn.com.d2s.smr.service.ad.ResetTokenIdentity;
 
 import java.nio.charset.StandardCharsets;
@@ -60,6 +61,7 @@ public class JwtTokenService implements TokenService {
         JWTClaimsSet refreshClaims = baseClaims(now)
                 .expirationTime(Date.from(now.plus(properties.refreshTokenExpirationDays(), ChronoUnit.DAYS)))
                 .claim(NAME_CLAIM, account.getUserName())
+                .claim("TokenVersion", account.getTokenVersion())
                 .claim(PURPOSE_CLAIM, REFRESH_PURPOSE)
                 .build();
 
@@ -68,7 +70,25 @@ public class JwtTokenService implements TokenService {
 
     @Override
     public Optional<String> resolveRefreshTokenOwner(String refreshToken) {
-        return resolvePurposeTokenOwner(refreshToken, REFRESH_PURPOSE);
+        return resolveRefreshToken(refreshToken).map(RefreshTokenIdentity::userName);
+    }
+
+    @Override
+    public Optional<RefreshTokenIdentity> resolveRefreshToken(String refreshToken) {
+        Optional<JWTClaimsSet> claims = resolvePurposeToken(refreshToken, REFRESH_PURPOSE);
+        if (claims.isEmpty()) {
+            return Optional.empty();
+        }
+        try {
+            String userName = claims.get().getStringClaim(NAME_CLAIM);
+            Integer version = extractTokenVersion(claims.get());
+            if (userName == null || userName.isBlank() || version == null) {
+                return Optional.empty();
+            }
+            return Optional.of(new RefreshTokenIdentity(userName, version));
+        } catch (Exception exception) {
+            return Optional.empty();
+        }
     }
 
     @Override
@@ -116,17 +136,19 @@ public class JwtTokenService implements TokenService {
         }
     }
 
-    private Optional<String> resolvePurposeTokenOwner(String token, String expectedPurpose) {
-        Optional<JWTClaimsSet> claims = resolvePurposeToken(token, expectedPurpose);
-        if (claims.isEmpty()) {
-            return Optional.empty();
+    private static Integer extractTokenVersion(JWTClaimsSet claims) {
+        Object versionClaim = claims.getClaim("TokenVersion");
+        if (versionClaim instanceof Number number) {
+            return number.intValue();
         }
-        try {
-            String userName = claims.get().getStringClaim(NAME_CLAIM);
-            return userName == null || userName.isBlank() ? Optional.empty() : Optional.of(userName);
-        } catch (Exception exception) {
-            return Optional.empty();
+        if (versionClaim instanceof String str && !str.isBlank()) {
+            try {
+                return Integer.parseInt(str.trim());
+            } catch (NumberFormatException ignored) {
+                return null;
+            }
         }
+        return null;
     }
 
     private Optional<JWTClaimsSet> resolvePurposeToken(String token, String expectedPurpose) {

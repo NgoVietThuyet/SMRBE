@@ -35,9 +35,11 @@ class FileControllerTest {
 
     private MockMvc mockMvc;
 
+    private static final String JIBRI_SECRET = "test-jibri-secret";
+
     @BeforeEach
     void setUp() {
-        mockMvc = MockMvcBuilders.standaloneSetup(new FileController(fileService))
+        mockMvc = MockMvcBuilders.standaloneSetup(new FileController(fileService, JIBRI_SECRET))
                 .setControllerAdvice(new GlobalExceptionHandler())
                 .build();
     }
@@ -51,10 +53,21 @@ class FileControllerTest {
 
         mockMvc.perform(multipart("/api/File/UploadFilesRecord")
                         .file(file)
+                        .header(FileController.JIBRI_SECRET_HEADER, JIBRI_SECRET)
                         .param("meetingId", "m1"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$[0].id").value("f1"))
                 .andExpect(jsonPath("$[0].fileName").value("rec.mp4"));
+    }
+
+    @Test
+    void uploadFilesRecordReturns401WhenUnauthenticated() throws Exception {
+        MockMultipartFile file = new MockMultipartFile("files", "rec.mp4", "video/mp4", "content".getBytes());
+
+        mockMvc.perform(multipart("/api/File/UploadFilesRecord")
+                        .file(file)
+                        .param("meetingId", "m1"))
+                .andExpect(status().isUnauthorized());
     }
 
     @Test
@@ -66,6 +79,7 @@ class FileControllerTest {
 
         mockMvc.perform(multipart("/api/File/UploadFilesRecord")
                         .file(file)
+                        .header(FileController.JIBRI_SECRET_HEADER, JIBRI_SECRET)
                         .param("meetingId", "m1"))
                 .andExpect(status().isNotFound())
                 .andExpect(jsonPath("$.message").value("Không tìm thấy cuộc họp."));

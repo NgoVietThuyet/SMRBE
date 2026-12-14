@@ -234,6 +234,13 @@ class MeetingRoomServiceImplTest {
         board.setMeetingId("m1");
         board.setRevision(3);
         when(whiteboardRepository.findFirstByMeetingId("m1")).thenReturn(Optional.of(board));
+        when(whiteboardRepository.updateIfRevisionMatches(
+                org.mockito.ArgumentMatchers.eq("w1"),
+                org.mockito.ArgumentMatchers.eq(3),
+                org.mockito.ArgumentMatchers.eq(4),
+                org.mockito.ArgumentMatchers.eq("[1]"),
+                org.mockito.ArgumentMatchers.eq("u1"),
+                any())).thenReturn(1);
 
         assertThatThrownBy(() -> service.saveWhiteboard("u1", "m1", new SaveWhiteboardRequest(2, "[]")))
                 .isInstanceOf(MeetingRoomService.WhiteboardConflictException.class);
@@ -247,9 +254,17 @@ class MeetingRoomServiceImplTest {
         MeetingInfo m = meeting(2, 0, null);
         stubMembers(m, person("host", 1, true), person("u1", 4, false));
         MtWhiteboard board = new MtWhiteboard();
+        board.setId("w1");
         board.setMeetingId("m1");
         board.setLocked(true);
         when(whiteboardRepository.findFirstByMeetingId("m1")).thenReturn(Optional.of(board));
+        when(whiteboardRepository.updateIfRevisionMatches(
+                org.mockito.ArgumentMatchers.eq("w1"),
+                org.mockito.ArgumentMatchers.eq(0),
+                org.mockito.ArgumentMatchers.eq(1),
+                org.mockito.ArgumentMatchers.eq("[]"),
+                org.mockito.ArgumentMatchers.eq("host"),
+                any())).thenReturn(1);
 
         assertThatThrownBy(() -> service.saveWhiteboard("u1", "m1", new SaveWhiteboardRequest(0, "[]")))
                 .isInstanceOf(SecurityException.class);

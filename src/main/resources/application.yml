@@ -58,6 +58,9 @@ smr:
     domain: ${JITSI_DOMAIN:meet.d2s.vn}
     app-id: ${JITSI_APP_ID:smr}
     external-api-url: ${JITSI_EXTERNAL_API_URL:https://meet.d2s.vn/external_api.js}
+  jibri:
+    # Secret header X-Jibri-Secret cho endpoint /api/File/UploadFilesRecord (nếu không gửi Bearer JWT).
+    upload-secret: ${JIBRI_UPLOAD_SECRET:}
   llm:
     url: ${LLM_URL:https://llm.d2s.vn/v1/chat/completions}
     api-key: ${LLM_API_KEY:d2s_llm_test}

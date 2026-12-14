@@ -42,6 +42,7 @@ import vn.com.d2s.smr.service.mt.impl.MeetingTranscriptServiceImpl;
 
 import java.security.Principal;
 import java.util.List;
+import java.util.NoSuchElementException;
 
 @RestController
 @RequestMapping("/api/Meeting")
@@ -372,12 +373,13 @@ public class MeetingController {
             @PathVariable String meetingId
     ) {
         try {
-            meetingService.getMeetingDetail(principal.getName(), meetingId);
+            meetingService.getMeetingDetail(principal.getName(), meetingId)
+                    .orElseThrow(() -> new NoSuchElementException("Không tìm thấy cuộc họp."));
             List<MeetingCaptionDto> list = transcriptService.getTranscriptsByMeetingId(meetingId);
             return ResponseEntity.ok(ApiResponse.success(list, null));
         } catch (SecurityException e) {
             return ResponseEntity.status(HttpStatus.FORBIDDEN).body(ApiResponse.failure(e.getMessage()));
-        } catch (IllegalArgumentException e) {
+        } catch (NoSuchElementException | IllegalArgumentException e) {
             return ResponseEntity.status(HttpStatus.NOT_FOUND).body(ApiResponse.failure(e.getMessage()));
         }
     }
@@ -389,12 +391,25 @@ public class MeetingController {
             @RequestBody MeetingCaptionDto request
     ) {
         try {
-            meetingService.getMeetingDetail(principal.getName(), meetingId);
+            MeetingDetailResponse detail = meetingService.getMeetingDetail(principal.getName(), meetingId)
+                    .orElseThrow(() -> new NoSuchElementException("Không tìm thấy cuộc họp."));
+            String userName = principal.getName();
+            if (request != null) {
+                request.setMeetingId(meetingId);
+                request.setSpeakerUserName(userName);
+                request.setSpeakerId(userName);
+                String speakerName = detail.participants() == null ? userName : detail.participants().stream()
+                        .filter(p -> p.userName() != null && p.userName().equalsIgnoreCase(userName))
+                        .map(p -> p.fullName() != null && !p.fullName().isBlank() ? p.fullName() : userName)
+                        .findFirst()
+                        .orElse(userName);
+                request.setSpeakerName(speakerName);
+            }
             MeetingCaptionDto saved = transcriptService.saveTranscriptSegment(meetingId, request);
             return ResponseEntity.ok(ApiResponse.success(saved, "Lưu phụ đề thành công."));
         } catch (SecurityException e) {
             return ResponseEntity.status(HttpStatus.FORBIDDEN).body(ApiResponse.failure(e.getMessage()));
-        } catch (IllegalArgumentException e) {
+        } catch (NoSuchElementException | IllegalArgumentException e) {
             return ResponseEntity.status(HttpStatus.NOT_FOUND).body(ApiResponse.failure(e.getMessage()));
         }
     }
@@ -405,7 +420,8 @@ public class MeetingController {
             @PathVariable String meetingId
     ) {
         try {
-            meetingService.getMeetingDetail(principal.getName(), meetingId);
+            meetingService.getMeetingDetail(principal.getName(), meetingId)
+                    .orElseThrow(() -> new NoSuchElementException("Không tìm thấy cuộc họp."));
             if (ragService == null) {
                 return ResponseEntity.ok(ApiResponse.success(new MeetingRagStatusResponse(meetingId, false, 0, null, "Dịch vụ RAG chưa sẵn sàng"), null));
             }
@@ -413,7 +429,7 @@ public class MeetingController {
             return ResponseEntity.ok(ApiResponse.success(status, null));
         } catch (SecurityException e) {
             return ResponseEntity.status(HttpStatus.FORBIDDEN).body(ApiResponse.failure(e.getMessage()));
-        } catch (IllegalArgumentException e) {
+        } catch (NoSuchElementException | IllegalArgumentException e) {
             return ResponseEntity.status(HttpStatus.NOT_FOUND).body(ApiResponse.failure(e.getMessage()));
         }
     }
@@ -448,7 +464,8 @@ public class MeetingController {
             @Valid @RequestBody MeetingAiChatRequest request
     ) {
         try {
-            meetingService.getMeetingDetail(principal.getName(), meetingId);
+            meetingService.getMeetingDetail(principal.getName(), meetingId)
+                    .orElseThrow(() -> new NoSuchElementException("Không tìm thấy cuộc họp."));
             if (ragService == null) {
                 return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).body(ApiResponse.failure("Dịch vụ RAG chưa sẵn sàng."));
             }
@@ -456,6 +473,8 @@ public class MeetingController {
             return ResponseEntity.ok(ApiResponse.success(response, null));
         } catch (SecurityException e) {
             return ResponseEntity.status(HttpStatus.FORBIDDEN).body(ApiResponse.failure(e.getMessage()));
+        } catch (NoSuchElementException e) {
+            return ResponseEntity.status(HttpStatus.NOT_FOUND).body(ApiResponse.failure(e.getMessage()));
         } catch (IllegalArgumentException e) {
             return ResponseEntity.badRequest().body(ApiResponse.failure(e.getMessage()));
         }
